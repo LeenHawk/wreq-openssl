@@ -16,6 +16,12 @@
 //! # }
 //! ```
 //!
+//! # Runtimes
+//!
+//! The `tokio-rt` (default) and `compio-rt` features select wreq's runtime. Handshakes fail
+//! under compio for now: its transport can leave a flush pending, which rust-openssl reports to
+//! OpenSSL as an error instead of a retry.
+//!
 //! # Linking
 //!
 //! `wreq` always links BoringSSL, which exports the same symbols as OpenSSL and ships archives
