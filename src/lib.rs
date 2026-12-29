@@ -109,7 +109,7 @@ impl OpenSslConnector {
     fn configure(&self, peer: TlsPeer<'_>) -> Result<Ssl, Error> {
         let mut ssl = Ssl::new(&self.context)?;
 
-        // A proxy is handed nothing wreq cannot use there, whatever the connector is set to.
+        // Offer only what wreq can use on this connection.
         let allowed = peer.alpn_protocols();
         let mut alpn = Vec::new();
         for protocol in self.alpn.as_deref().unwrap_or(allowed) {
