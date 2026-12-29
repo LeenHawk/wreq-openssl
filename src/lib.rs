@@ -16,32 +16,30 @@
 //! # }
 //! ```
 //!
-//! BoringSSL stays linked because `wreq` depends on it. This crate enables wreq's
-//! `prefix-symbols` feature so that the two libraries do not share symbol names, and its build
-//! script links OpenSSL's shared libraries by file name.
+//! # Linking
+//!
+//! `wreq` always links BoringSSL, which exports the same symbols as OpenSSL and ships archives
+//! with the same names. This crate enables wreq's `prefix-symbols` feature for the symbols. For
+//! the names, its build script links OpenSSL's shared libraries by file name, which covers Linux
+//! only; other systems are not supported yet. The script can go once `btls-sys` gives its
+//! archives names of their own.
 
-use std::{
-    fmt, io,
-    net::IpAddr,
-    pin::Pin,
-    task::{Context, Poll},
-};
+use std::{fmt, net::IpAddr, pin::Pin};
 
 use openssl::{
     error::ErrorStack,
-    ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslMode, SslRef, SslVerifyMode},
-    x509::verify::X509CheckFlags,
+    ssl::{self, Ssl, SslContext, SslContextBuilder, SslMethod, SslMode, SslVerifyMode},
+    x509::{X509VerifyResult, verify::X509CheckFlags},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_openssl::SslStream;
-use wreq::tls::{AlpnProtocol, TlsConnection, TlsConnector, TlsPeer};
+use wreq::tls::{AlpnProtocol, TlsConnector, TlsPeer};
 
 /// Performs wreq's TLS handshakes with OpenSSL.
 #[derive(Clone)]
 pub struct OpenSslConnector {
     context: SslContext,
     alpn: Option<Vec<AlpnProtocol>>,
-    verify: bool,
     verify_hostname: bool,
     sni: bool,
 }
@@ -50,110 +48,98 @@ pub struct OpenSslConnector {
 pub struct OpenSslConnectorBuilder {
     context: SslContextBuilder,
     alpn: Option<Vec<AlpnProtocol>>,
-    verify: bool,
     verify_hostname: bool,
     sni: bool,
 }
 
-/// A TLS stream established by an [`OpenSslConnector`].
-pub struct OpenSslStream<Io>(SslStream<Io>);
-
 /// An OpenSSL setup or handshake failure.
 #[derive(Debug)]
-pub struct Error(String);
+#[non_exhaustive]
+pub enum Error {
+    /// OpenSSL rejected a setting.
+    Setup(ErrorStack),
+    /// The handshake failed. `verify` holds the outcome of certificate verification.
+    Handshake {
+        source: ssl::Error,
+        verify: X509VerifyResult,
+    },
+    /// The peer's host name cannot be verified.
+    InvalidHost(String),
+    /// The `openssl` crate is bound to this library instead of OpenSSL 3 or later.
+    UnsupportedLibrary(&'static str),
+}
 
 // ===== impl OpenSslConnector =====
 
 impl OpenSslConnector {
-    /// Starts from a client context that trusts the system's default roots.
+    /// Starts from a client context that verifies certificates against the system's default
+    /// roots.
     ///
     /// # Errors
     ///
     /// Fails if the linked library is not OpenSSL 3 or later, which includes the case where
     /// BoringSSL was linked in its place.
     pub fn builder() -> Result<OpenSslConnectorBuilder, Error> {
-        check_library()?;
-        let mut context = SslContextBuilder::new(SslMethod::tls_client()).map_err(Error::new)?;
-        context.set_default_verify_paths().map_err(Error::new)?;
-        // Async writes may be retried from another buffer.
-        context.set_mode(
-            SslMode::AUTO_RETRY
-                | SslMode::ENABLE_PARTIAL_WRITE
-                | SslMode::ACCEPT_MOVING_WRITE_BUFFER
-                | SslMode::RELEASE_BUFFERS,
-        );
+        let version = openssl::version::version();
+        if !version.starts_with("OpenSSL ") || openssl::version::number() < 0x3000_0000 {
+            return Err(Error::UnsupportedLibrary(version));
+        }
+
+        let mut context = SslContextBuilder::new(SslMethod::tls_client())?;
+        context.set_default_verify_paths()?;
+        context.set_verify(SslVerifyMode::PEER);
+        context
+            .verify_param_mut()
+            .set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
+        // tokio retries a pending write with whatever buffer it is polled with next.
+        context.set_mode(SslMode::ENABLE_PARTIAL_WRITE | SslMode::ACCEPT_MOVING_WRITE_BUFFER);
         // Read all available ciphertext at once. A close_notify left unread in the socket makes
         // the kernel reset the connection when it is closed.
         context.set_read_ahead(true);
-        Self::from_context(context)
-    }
 
-    /// Starts from a context configured by the caller.
-    ///
-    /// The context is used as given, without the modes and read-ahead that
-    /// [`OpenSslConnector::builder`] sets. Certificate verification is still enabled on every
-    /// connection unless [`OpenSslConnectorBuilder::verify`] turns it off.
-    ///
-    /// # Errors
-    ///
-    /// See [`OpenSslConnector::builder`].
-    pub fn from_context(context: SslContextBuilder) -> Result<OpenSslConnectorBuilder, Error> {
-        check_library()?;
         Ok(OpenSslConnectorBuilder {
             context,
             alpn: None,
-            verify: true,
             verify_hostname: true,
             sni: true,
         })
     }
 
-    fn configure(&self, peer: &TlsPeer) -> Result<Ssl, ErrorStack> {
+    /// Prepares the session of one handshake.
+    fn configure(&self, peer: TlsPeer<'_>) -> Result<Ssl, Error> {
         let mut ssl = Ssl::new(&self.context)?;
-        let host = peer.host();
-        let ip = host.parse::<IpAddr>().ok();
 
+        // A proxy is handed nothing wreq cannot use there, whatever the connector is set to.
+        let allowed = peer.alpn_protocols();
+        let mut alpn = Vec::new();
+        for protocol in self.alpn.as_deref().unwrap_or(allowed) {
+            if allowed.contains(protocol) {
+                alpn.push(protocol.as_bytes().len() as u8);
+                alpn.extend_from_slice(protocol.as_bytes());
+            }
+        }
+        // An empty list also clears what the session inherited from the context.
+        ssl.set_alpn_protos(&alpn)?;
+
+        // A fully qualified name is sent and verified without its trailing dot.
+        let host = peer.host().strip_suffix('.').unwrap_or(peer.host());
+        let ip = host.parse::<IpAddr>().ok();
         if self.sni && ip.is_none() {
             ssl.set_hostname(host)?;
         }
-
-        let alpn = self.alpn_wire(peer.alpn_protocols());
-        if !alpn.is_empty() {
-            ssl.set_alpn_protos(&alpn)?;
-        }
-
-        // A verify callback installed on the context stays in place.
-        ssl.set_verify(match self.verify {
-            true => SslVerifyMode::PEER,
-            false => SslVerifyMode::NONE,
-        });
-        if self.verify && self.verify_hostname {
-            let param = ssl.param_mut();
+        // Turning the hostname check off applies to request targets, never to a proxy.
+        if self.verify_hostname || peer.is_proxy() {
+            // OpenSSL reads an empty name as "no check" and a leading dot as "any subdomain".
+            if host.is_empty() || host.starts_with('.') {
+                return Err(Error::InvalidHost(host.to_owned()));
+            }
             match ip {
-                Some(ip) => param.set_ip(ip)?,
-                None => {
-                    param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
-                    param.set_host(host)?;
-                }
+                Some(ip) => ssl.param_mut().set_ip(ip)?,
+                None => ssl.param_mut().set_host(host)?,
             }
         }
 
         Ok(ssl)
-    }
-
-    /// Encodes the ALPN list for one handshake.
-    ///
-    /// Without a configured list this is wreq's own list. A configured list keeps its order and
-    /// drops the protocols wreq cannot use on this connection.
-    fn alpn_wire(&self, allowed: &[AlpnProtocol]) -> Vec<u8> {
-        let configured = self.alpn.as_deref().unwrap_or(allowed);
-        let mut wire = Vec::new();
-        for proto in configured.iter().filter(|proto| allowed.contains(proto)) {
-            let name = proto.as_bytes();
-            wire.push(name.len() as u8);
-            wire.extend_from_slice(name);
-        }
-        wire
     }
 }
 
@@ -161,20 +147,30 @@ impl<Io> TlsConnector<Io> for OpenSslConnector
 where
     Io: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
 {
-    type Connection = OpenSslStream<Io>;
+    type Connection = SslStream<Io>;
     type Error = Error;
 
-    async fn connect(&self, io: Io, peer: TlsPeer) -> Result<Self::Connection, Self::Error> {
-        // OpenSSL reads an empty name as "no check" and a leading dot as "any subdomain".
-        let host = peer.host();
-        if host.is_empty() || host.starts_with('.') {
-            return Err(Error(format!("invalid TLS host name `{host}`")));
-        }
-        let ssl = self.configure(&peer).map_err(Error::new)?;
-        let mut stream = SslStream::new(ssl, io).map_err(Error::new)?;
+    async fn connect(&self, io: Io, peer: TlsPeer<'_>) -> Result<Self::Connection, Error> {
+        let mut stream = SslStream::new(self.configure(peer)?, io)?;
         match Pin::new(&mut stream).connect().await {
-            Ok(()) => Ok(OpenSslStream(stream)),
-            Err(err) => Err(Error::handshake(stream.ssl(), err)),
+            Ok(()) => Ok(stream),
+            Err(source) => Err(Error::Handshake {
+                source,
+                verify: stream.ssl().verify_result(),
+            }),
+        }
+    }
+
+    fn negotiated_alpn(stream: &Self::Connection) -> Option<&[u8]> {
+        stream.ssl().selected_alpn_protocol()
+    }
+
+    fn peer_certificate_chain(stream: &Self::Connection) -> Option<Vec<Vec<u8>>> {
+        let ssl = stream.ssl();
+        match ssl.peer_cert_chain() {
+            Some(chain) => chain.iter().map(|cert| cert.to_der().ok()).collect(),
+            // A resumed session keeps only the leaf.
+            None => Some(vec![ssl.peer_certificate()?.to_der().ok()?]),
         }
     }
 }
@@ -182,11 +178,12 @@ where
 // ===== impl OpenSslConnectorBuilder =====
 
 impl OpenSslConnectorBuilder {
-    /// Returns the OpenSSL context to configure trust roots, protocol versions, cipher suites,
-    /// groups, client certificates and anything else OpenSSL offers.
+    /// Returns the OpenSSL context, to configure trust roots, protocol versions, cipher suites,
+    /// groups, client certificates and anything else OpenSSL offers. Certificate verification
+    /// is turned off here too, with `set_verify(SslVerifyMode::NONE)`.
     ///
-    /// SNI, ALPN and the verification target are set per connection by the connector; settings
-    /// for those on the context are overridden.
+    /// The connector sets SNI, ALPN and the name to verify on every connection, so settings for
+    /// those on the context have no effect.
     pub fn context_mut(&mut self) -> &mut SslContextBuilder {
         &mut self.context
     }
@@ -204,15 +201,8 @@ impl OpenSslConnectorBuilder {
         self
     }
 
-    /// Controls certificate verification, which is on by default.
-    ///
-    /// Turning it off also turns off the hostname check.
-    pub fn verify(mut self, enabled: bool) -> Self {
-        self.verify = enabled;
-        self
-    }
-
-    /// Controls whether the certificate must match the host, which is on by default.
+    /// Controls whether the certificate of a request's target must match its host, which is on
+    /// by default. The certificate of an HTTPS proxy must always match.
     pub fn verify_hostname(mut self, enabled: bool) -> Self {
         self.verify_hostname = enabled;
         self
@@ -229,108 +219,45 @@ impl OpenSslConnectorBuilder {
         OpenSslConnector {
             context: self.context.build(),
             alpn: self.alpn,
-            verify: self.verify,
             verify_hostname: self.verify_hostname,
             sni: self.sni,
         }
     }
 }
 
-/// Fails unless the `openssl` crate is bound to OpenSSL 3 or later.
-///
-/// BoringSSL exports the same function names. If its archive were linked in place of OpenSSL,
-/// it would report itself here.
-fn check_library() -> Result<(), Error> {
-    let version = openssl::version::version();
-    if version.starts_with("OpenSSL ") && openssl::version::number() >= 0x3000_0000 {
-        return Ok(());
-    }
-    Err(Error(format!(
-        "wreq-openssl needs OpenSSL 3 or later, but is linked against `{version}`"
-    )))
-}
-
-// ===== impl OpenSslStream =====
-
-impl<Io> OpenSslStream<Io> {
-    /// Returns the OpenSSL session of this connection.
-    pub fn ssl(&self) -> &SslRef {
-        self.0.ssl()
-    }
-}
-
-impl<Io> TlsConnection for OpenSslStream<Io>
-where
-    Io: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
-{
-    fn negotiated_alpn(&self) -> Option<&[u8]> {
-        self.0.ssl().selected_alpn_protocol()
-    }
-
-    fn peer_certificate_chain(&self) -> Option<Vec<Vec<u8>>> {
-        let chain = self.0.ssl().peer_cert_chain()?;
-        chain.iter().map(|cert| cert.to_der().ok()).collect()
-    }
-}
-
-impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for OpenSslStream<Io> {
-    #[inline]
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for OpenSslStream<Io> {
-    #[inline]
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    #[inline]
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    #[inline]
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
 // ===== impl Error =====
 
-impl Error {
-    fn new(err: impl fmt::Display) -> Error {
-        Error(err.to_string())
-    }
-
-    /// Describes a failed handshake, adding the reason when the certificate was rejected.
-    fn handshake(ssl: &SslRef, err: openssl::ssl::Error) -> Error {
-        let rejected = err.ssl_error().is_some_and(|stack| {
-            stack
-                .errors()
-                .iter()
-                .any(|err| err.reason() == Some("certificate verify failed"))
-        });
-        match rejected {
-            true => Error(format!("{err}: {}", ssl.verify_result().error_string())),
-            false => Error::new(err),
-        }
+impl From<ErrorStack> for Error {
+    fn from(stack: ErrorStack) -> Error {
+        Error::Setup(stack)
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Error::Setup(stack) => write!(f, "OpenSSL setup failed: {stack}"),
+            Error::Handshake { source, verify } if *verify != X509VerifyResult::OK => {
+                write!(f, "{source}: {}", verify.error_string())
+            }
+            Error::Handshake { source, .. } => source.fmt(f),
+            Error::InvalidHost(host) => write!(f, "invalid TLS host name `{host}`"),
+            Error::UnsupportedLibrary(version) => {
+                write!(
+                    f,
+                    "OpenSSL 3 or later is required, but `{version}` is linked"
+                )
+            }
+        }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Setup(stack) => Some(stack),
+            Error::Handshake { source, .. } => Some(source),
+            Error::InvalidHost(_) | Error::UnsupportedLibrary(_) => None,
+        }
+    }
+}

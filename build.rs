@@ -3,6 +3,8 @@
 //! Both ship a `libssl` and a `libcrypto`. `openssl-sys` asks the linker for `-lssl`, which finds
 //! BoringSSL's `libssl.a` first because `btls-sys` adds its output to the search path. Asking
 //! for the exact shared library name cannot match an archive.
+//!
+//! Linux only. Distinct archive names in `btls-sys` would make this script unnecessary.
 
 use std::{env, ffi::OsString, path::Path};
 

@@ -6,6 +6,12 @@ license = "Apache-2.0"
 edition = "2024"
 rust-version = "1.100"
 
+[features]
+default = ["tokio-rt"]
+# wreq needs one of its runtimes.
+tokio-rt = ["wreq/tokio-rt"]
+compio-rt = ["wreq/compio-rt"]
+
 [dependencies]
 # `prefix-symbols` renames BoringSSL's symbols so that OpenSSL can be linked next to it.
 wreq = { path = "../gproxy-upstream-prs/wreq-openssl", default-features = false, features = ["prefix-symbols"] }
@@ -23,6 +29,7 @@ bytes = "1.11.1"
 http-body-util = "0.1.4"
 hyper = { version = "1.7.0", default-features = false, features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.20", features = ["http1", "http2", "server-auto", "tokio"] }
+socket2 = "0.6.3"
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 
 # wreq's own patches do not apply when it is a path dependency.
