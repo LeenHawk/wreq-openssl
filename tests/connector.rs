@@ -563,7 +563,7 @@ async fn unix_socket_tunnel() {
     });
 
     let client = Client::builder()
-        .proxy(Proxy::unix(path.as_str()).unwrap())
+        .proxy(Proxy::unix(path.as_path()).unwrap())
         .timeout(Duration::from_secs(10))
         .tls_connector(trusting(&cert.0).build())
         .build()
