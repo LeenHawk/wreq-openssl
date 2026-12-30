@@ -30,7 +30,7 @@ use tokio::{
 };
 use tokio_btls::SslStream;
 use wreq::{
-    Client, ClientBuilder, Proxy, Version,
+    Client, ClientBuilder, Emulation, Proxy, Version,
     tls::{AlpnProtocol, TlsInfo, trust::CertStore},
 };
 use wreq_openssl::{OpenSslConnector, OpenSslConnectorBuilder};
@@ -303,6 +303,29 @@ async fn both_libraries_share_a_process() {
         exchange(&openssl, Version::HTTP_11),
         exchange(&boringssl, Version::HTTP_11),
     );
+}
+
+#[tokio::test]
+async fn an_emulation_switches_one_request_to_openssl() {
+    let cert = loopback_cert();
+    let server = serve(&cert).await;
+    let connector = trusting(&cert.0).alpn_protocols(NODE).build();
+    let node = Emulation::builder()
+        .tls_connector(connector)
+        .build(Default::default());
+    let client = Client::builder()
+        .no_proxy()
+        .resolve("wreq.test", server.addr)
+        .build()
+        .unwrap();
+
+    let url = server.url("wreq.test");
+    client.get(&url).emulation(node).send().await.unwrap();
+    assert_eq!(server.last().alpn.unwrap(), HTTP1_THEN_H2);
+
+    // Without it the request goes to BoringSSL, which does not trust the test certificate.
+    let error = client.get(&url).send().await.unwrap_err();
+    assert!(error.is_connect(), "{error:?}");
 }
 
 #[tokio::test]

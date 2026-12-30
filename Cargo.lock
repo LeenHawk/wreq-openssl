@@ -2075,7 +2075,7 @@ dependencies = [
 [[package]]
 name = "wreq"
 version = "0.16.1"
-source = "git+https://github.com/LeenHawk/wreq?branch=feat%2Fexternal-tls-connector#40930123a63a99e47db41bda56ac455169b9ed1e"
+source = "git+https://github.com/LeenHawk/wreq?branch=feat%2Foptional-openssl#d1303f58a870bca01ea30fa87ef8ef8622bad2f7"
 dependencies = [
  "btls",
  "btls-sys",

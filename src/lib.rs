@@ -16,6 +16,9 @@
 //! # }
 //! ```
 //!
+//! `wreq::Emulation::builder().tls_connector(connector)` makes it part of an emulation instead,
+//! which a client or a single request can use.
+//!
 //! # Runtimes
 //!
 //! The `tokio-rt` (default) and `compio-rt` features select wreq's runtime. compio also needs the
