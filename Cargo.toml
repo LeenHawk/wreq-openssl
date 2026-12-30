@@ -14,7 +14,7 @@ compio-rt = ["wreq/compio-rt"]
 
 [dependencies]
 # `prefix-symbols` renames BoringSSL's symbols so that OpenSSL can be linked next to it.
-wreq = { path = "../gproxy-upstream-prs/wreq-openssl", default-features = false, features = ["prefix-symbols"] }
+wreq = { git = "https://github.com/LeenHawk/wreq", branch = "feat/external-tls-connector", default-features = false, features = ["prefix-symbols"] }
 openssl = "0.10.83"
 # A direct dependency, so that the build script can see how OpenSSL is linked.
 openssl-sys = "0.9.119"
@@ -22,20 +22,33 @@ tokio-openssl = "0.6.5"
 tokio = { version = "1.52.3", default-features = false }
 
 [dev-dependencies]
-wreq = { path = "../gproxy-upstream-prs/wreq-openssl", features = ["socks"] }
+wreq = { git = "https://github.com/LeenHawk/wreq", branch = "feat/external-tls-connector", default-features = false, features = ["http2", "socks", "webpki-roots"] }
 btls = "0.5.6"
 tokio-btls = "0.5.6"
 bytes = "1.11.1"
+compio = { version = "0.19.2", features = ["macros"] }
 http-body-util = "0.1.4"
 hyper = { version = "1.7.0", default-features = false, features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.20", features = ["http1", "http2", "server-auto", "tokio"] }
 socket2 = "0.6.3"
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 
-# wreq's own patches do not apply when it is a path dependency.
+[[test]]
+name = "connector"
+required-features = ["tokio-rt"]
+
+[[test]]
+name = "compio"
+required-features = ["compio-rt"]
+
+# wreq's own patches do not apply when it is a dependency.
 [patch.crates-io]
 btls = { git = "https://github.com/0x676e67/btls", branch = "main" }
 btls-sys = { git = "https://github.com/0x676e67/btls", branch = "main" }
 tokio-btls = { git = "https://github.com/0x676e67/btls", branch = "main" }
 http2 = { git = "https://github.com/0x676e67/http2", branch = "master" }
 netty = { git = "https://github.com/0x676e67/netty", branch = "main" }
+# Pending flushes, needed by compio, until rust-openssl#2709 is released.
+openssl = { git = "https://github.com/LeenHawk/rust-openssl", branch = "flush-retry" }
+openssl-sys = { git = "https://github.com/LeenHawk/rust-openssl", branch = "flush-retry" }
+openssl-macros = { git = "https://github.com/LeenHawk/rust-openssl", branch = "flush-retry" }
