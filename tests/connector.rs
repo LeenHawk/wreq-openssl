@@ -546,8 +546,7 @@ async fn socks_tunnels() {
 async fn unix_socket_tunnel() {
     let cert = loopback_cert();
     let server = serve(&cert).await;
-    // Relative to the package root, which keeps the path short.
-    let path = format!("target/connector-{}.sock", std::process::id());
+    let path = std::env::temp_dir().join(format!("wreq-openssl-{}.sock", std::process::id()));
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let port = server.addr.port();
     tokio::spawn(async move {
