@@ -2,7 +2,7 @@
 name = "wreq-openssl"
 version = "0.1.0"
 description = "OpenSSL TLS connector for the wreq HTTP client"
-license = "Apache-2.0"
+license = "MIT"
 edition = "2024"
 rust-version = "1.100"
 
